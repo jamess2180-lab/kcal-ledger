@@ -1108,13 +1108,18 @@ a{color:var(--accent)}
         &&!/(tts|image|embedding|live|audio|robotics|computer-use|native)/i.test(m.name))
       .map(m=>({id:m.name.replace(/^models\//,''),label:m.displayName||m.name.replace(/^models\//,'')}));
   }
-  // prefer the newest stable Flash (not Lite), then newest Flash of any kind, then anything
-  function pickDefaultModel(list){
+  // preference: stable before preview (previews are often overloaded), Flash before Flash-Lite before Pro, newer before older
+  function rankModels(list){
     const ver=id=>{const m=id.match(/gemini-(\d+(?:\.\d+)?)/);return m?parseFloat(m[1]):0;};
-    const rank=m=>ver(m.id)*10-(/preview|exp/i.test(m.id)?1:0)-(/latest/.test(m.id)?0.5:0);
-    const by=arr=>arr.slice().sort((a,b)=>rank(b)-rank(a))[0];
-    return by(list.filter(m=>/flash/.test(m.id)&&!/lite/.test(m.id)))||by(list.filter(m=>/flash/.test(m.id)))||list[0];
+    const score=m=>{const id=m.id;
+      return (/preview|exp/i.test(id)?0:1000)+(/flash/.test(id)?(/lite/.test(id)?200:300):(/pro/.test(id)?100:0))+ver(id)*10-(/latest/.test(id)?5:0);};
+    return list.slice().sort((a,b)=>score(b)-score(a));
   }
+  function pickDefaultModel(list){return rankModels(list)[0];}
+  function cachedModels(){try{const l=JSON.parse(lsGet(MODELS_LS)||'[]');return Array.isArray(l)?l:[];}catch(e){return [];}}
+  // another model to try when the current one is overloaded
+  function altModel(not){return rankModels(cachedModels()).find(m=>!not.includes(m.id)&&!/pro/.test(m.id));}
+  const wait=(ms,signal)=>new Promise((res,rej)=>{const t=setTimeout(res,ms);if(signal)signal.addEventListener('abort',()=>{clearTimeout(t);rej(aiErr('cancelled'));},{once:true});});
   async function ensureModel(key,force){
     if(!force&&lsGet(MODEL_LS)) return;
     try{
@@ -1143,15 +1148,24 @@ a{color:var(--accent)}
     if(json) body.generationConfig.responseMimeType='application/json';
     if(temperature!=null) body.generationConfig.temperature=temperature;
     const stream=!!onText;
-    const url=`${GEMINI}/models/${encodeURIComponent(gem.model())}:${stream?'streamGenerateContent?alt=sse':'generateContent'}`;
+    const model=opts._model||gem.model(), tried=opts._tried||[model], tries=opts._tries||0;
+    const url=`${GEMINI}/models/${encodeURIComponent(model)}:${stream?'streamGenerateContent?alt=sse':'generateContent'}`;
     let res;
     try{res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body),signal});}
     catch(e){throw aiErr(e&&e.name==='AbortError'?'cancelled':'network');}
     if(!res.ok){
       const err=await httpErr(res);
-      if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,opts,true);}
+      if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,{...opts,_model:undefined,_tried:undefined,_tries:0},true);}
+      if(err.code==='server_busy'){
+        // overloaded: wait and retry the same model twice, then move to the next model on the list
+        if(tries<2){await wait(1500*(tries+1),signal);return gemCall(input,{...opts,_model:model,_tried:tried,_tries:tries+1},retried);}
+        const alt=altModel(tried);
+        if(alt&&tried.length<3) return gemCall(input,{...opts,_model:alt.id,_tried:tried.concat(alt.id),_tries:0},retried);
+        err.message=`${model}：${err.message||'伺服器忙碌'}`;
+      }
       throw err;
     }
+    if(opts._model&&opts._model!==gem.model()){lsSet(MODEL_LS,opts._model);toast(`${tried[0]} 太忙，已改用 ${opts._model}`);}
     let text='',finish='',blocked='';
     const take=obj=>{
       if(obj&&obj.promptFeedback&&obj.promptFeedback.blockReason) blocked=obj.promptFeedback.blockReason;
@@ -1226,8 +1240,12 @@ a{color:var(--accent)}
       lsSet(KEY_LS,key); lsSet(MODELS_LS,JSON.stringify(list));
       const cur=lsGet(MODEL_LS); if(!cur||!list.some(m=>m.id===cur)) lsSet(MODEL_LS,pickDefaultModel(list).id);
       fillModelSelect(); updateAiUi(); updateCoachUi();
+      n.textContent=`key 有效，正在試用 ${gem.model()}…`;
+      await gemCall('只回覆兩個字：正常');
+      fillModelSelect();
       n.textContent=`連線成功，已儲存 key，目前用 ${gem.model()}。`;
     }catch(e){
+      if(e&&e.code==='server_busy'){n.textContent=`key 有效，但 Gemini 目前忙碌中，稍後再試或換一個模型。（${String(e.message||'').slice(0,120)}）`;return;}
       n.textContent=({bad_key:'API key 無效，請確認有完整貼上。',forbidden:'這個 key 沒有使用權限，請到 AI Studio 確認。',network:'連不上 Gemini，請檢查網路。',rate_limited:'請求太頻繁，稍等一下再試。',model_not_found:'這個 key 沒有可用的 Gemini 模型。'})[e&&e.code]||('連線失敗：'+((e&&e.message)||'未知錯誤'));
     }finally{b.disabled=false;}
   }
@@ -1301,7 +1319,7 @@ a{color:var(--accent)}
     forbidden:'Gemini 拒絕了這個 key（可能沒有權限或已停用），請到設定檢查。',
     model_not_found:'找不到這個 Gemini 模型，請到設定按「測試連線」重新選擇。',
     rate_limited:'超過 Gemini 的額度或頻率限制，稍等一下再試。',
-    server_busy:'Gemini 暫時忙碌中，稍後再試。',
+    server_busy:'Gemini 暫時忙碌中（已自動重試並換過模型），稍後再試，或到設定換一個模型。',
     network:'連不上 Gemini，請檢查網路後再試一次。',
     bad_request:'Gemini 無法處理這次的內容，換個說法或換張照片再試。',
     refused:'這段內容 Gemini 不願意處理，換個說法試試。',
@@ -1312,7 +1330,8 @@ a{color:var(--accent)}
   function handleErr(e, say){
     const code=e&&e.code;
     if(code==='cancelled') return;
-    say(AI_MSG[code]||'連線中斷，請再試一次。',true);
+    const why=['server_busy','bad_request','forbidden','refused'].includes(code)&&e.message&&e.message!==code?`（Gemini 回覆：${String(e.message).slice(0,160)}）`:'';
+    say((AI_MSG[code]||'連線中斷，請再試一次。')+why,true);
     if(['no_key','bad_key','forbidden','model_not_found'].includes(code)) toast(AI_MSG[code],'去設定',()=>openSheet('key'));
   }
 
