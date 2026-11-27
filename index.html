@@ -620,8 +620,11 @@ a{color:var(--accent)}
       if(n===null) t+='還沒備份過，建議到設定匯出一份備份。';
       else if(n>=7) t+=`上次備份是 ${n} 天前，建議到設定再匯出一次。`;
     }
+    if(isIOS()&&!isStandalone()) t+='加到主畫面後，主畫面版會是另一份空白資料：先在這裡匯出備份，再到主畫面版匯入，並重填 API key。';
     $('storeNote').textContent=t;
   }
+  function isStandalone(){try{return navigator.standalone===true||matchMedia('(display-mode: standalone)').matches;}catch(e){return false;}}
+  function isIOS(){return /iP(hone|ad|od)/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);}
   function watchDay(){}
   function persistAll(){
     local.data={days:state.days,goals:state.goalsSet?state.goals:null,weights:state.weights,profile:state.profile};
@@ -1217,7 +1220,9 @@ a{color:var(--accent)}
     $('setupCard').hidden=!(noData||noKey);
     $('setupImport').hidden=!noData;
     $('setupKey').hidden=!noKey;
-    $('setupText').textContent = noData&&noKey
+    $('setupText').textContent = noData&&isStandalone()
+      ? '主畫面版跟 Safari 是分開存資料的，Safari 裡的記錄和 API key 不會自動帶過來。請先在 Safari 開熱量帳本，到設定按「匯出備份」，再回到這裡匯入那個備份檔，並重新填一次 API key。之後都用主畫面版記錄就好。'
+      : noData&&noKey
       ? '這是熱量帳本的獨立版，AI 改用你自己的 Gemini API key。先匯入舊版的備份檔，再填入 API key，就能接著用。'
       : noData ? '還沒有任何記錄。如果有備份檔，可以先匯入。'
       : '填入你的 Gemini API key，就能用 AI 估算熱量、請 AI 給建議和問小小營養師。';
