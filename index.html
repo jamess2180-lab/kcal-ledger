@@ -1135,7 +1135,8 @@ a{color:var(--accent)}
     if(!Array.isArray(l)||!l.length){el.textContent='';return;}
     el.textContent='最近的 AI 呼叫：'+l.slice(0,3).map(r=>{
       const d=new Date(r.at), hm=`${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
-      return `${hm} ${r.kind||''} ${r.model} ${(r.ms/1000).toFixed(1)} 秒`+(r.tries>1?`（試了 ${r.tries} 次）`:'')+(r.err?`，失敗：${r.err}`:'');
+      return `${hm} ${r.kind||''} ${r.model} ${(r.ms/1000).toFixed(1)} 秒`+(r.tries>1?`（試了 ${r.tries} 次）`:'')
+        +(r.out!=null&&!r.err?`，思考 ${r.thought||0}／輸出 ${r.out} tokens`+(r.finish&&r.finish!=='STOP'?`（${r.finish}）`:''):'')+(r.err?`，失敗：${r.err}`:'');
     }).join('；')+'。';
   }
   function cachedModels(){try{const l=JSON.parse(lsGet(MODELS_LS)||'[]');return Array.isArray(l)?l:[];}catch(e){return [];}}
@@ -1165,9 +1166,10 @@ a{color:var(--accent)}
     return partCache.get(blob);
   }
   // fast = as little "thinking" as the model allows; thinking is what makes a photo estimate take 10+ seconds
-  function thinkingFor(model){
-    if(/gemini-3/.test(model)) return {thinkingLevel:/flash/.test(model)?'minimal':'low'};
-    if(/gemini-2\.5/.test(model)) return {thinkingBudget:/pro/.test(model)?128:0};
+  const isG3=m=>/gemini-([3-9]|\d\d)/.test(m);
+  function thinkingFor(model,step){
+    if(isG3(model)) return [{thinkingLevel:'minimal'},{thinkingLevel:'low'}][step]||null;
+    if(/gemini-2\.5/.test(model)) return step?null:{thinkingBudget:/pro/.test(model)?128:0};
     return null;
   }
   async function gemCall(input,opts={},retried){
@@ -1175,17 +1177,19 @@ a{color:var(--accent)}
     migrateModel(); await ensureModel(key);
     const t0=opts._t0||Date.now(), n=(opts._n||0)+1, st=opts.onStatus||(()=>{});
     const fail=(err,m)=>{if(err.code!=='cancelled')logGem({at:t0,kind:opts.kind||'',model:m,ms:Date.now()-t0,tries:n,err:err.code});return err;};
-    const {images,signal,json,onText,system,temperature,fast}=opts;
+    const {images,signal,json,onText,system,temperature,fast,maxTokens}=opts;
     const turns=typeof input==='string'?[{role:'user',content:input}]:input;
     const contents=turns.map(t=>({role:t.role==='assistant'?'model':'user',parts:[{text:t.content}]}));
     if(images&&images.length){const last=contents[contents.length-1];last.parts=(await Promise.all(images.map(blobToPart))).concat(last.parts);}
     const body={contents,generationConfig:{}};
     if(system) body.systemInstruction={parts:[{text:system}]};
     if(json) body.generationConfig.responseMimeType='application/json';
-    if(temperature!=null) body.generationConfig.temperature=temperature;
     const stream=!!onText;
     const model=opts._model||gem.model(), tried=opts._tried||[model], tries=opts._tries||0;
-    const think=fast&&!opts._noThink?thinkingFor(model):null;
+    // Gemini 3 is tuned for temperature 1.0; lower values can make it loop until it hits the length limit
+    if(temperature!=null&&!isG3(model)) body.generationConfig.temperature=temperature;
+    if(maxTokens) body.generationConfig.maxOutputTokens=maxTokens;
+    const tstep=opts._thinkStep||0, think=fast?thinkingFor(model,tstep):null;
     if(think) body.generationConfig.thinkingConfig=think;
     const url=`${GEMINI}/models/${encodeURIComponent(model)}:${stream?'streamGenerateContent?alt=sse':'generateContent'}`;
     let res;
@@ -1193,20 +1197,21 @@ a{color:var(--accent)}
     catch(e){throw fail(aiErr(e&&e.name==='AbortError'?'cancelled':'network'),model);}
     if(!res.ok){
       const err=await httpErr(res);
-      if(think&&err.code==='bad_request'&&/think/i.test(err.message||'')) return gemCall(input,{...opts,_t0:t0,_n:n,_model:model,_tried:tried,_tries:tries,_noThink:true},retried);
+      if(think&&err.code==='bad_request'&&/think/i.test(err.message||'')) return gemCall(input,{...opts,_t0:t0,_n:n,_model:model,_tried:tried,_tries:tries,_thinkStep:tstep+1},retried);
       if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,{...opts,_t0:t0,_n:n,_model:undefined,_tried:undefined,_tries:0},true);}
       if(err.code==='server_busy'){
         // overloaded: retry the same model once after 1 s, then move to the next model on the list
         if(tries<1){st(`${model} 忙碌中，1 秒後重試…`);await wait(1000,signal);st(`${model} 重試中…`);return gemCall(input,{...opts,_t0:t0,_n:n,_model:model,_tried:tried,_tries:tries+1},retried);}
         const alt=altModel(tried);
-        if(alt&&tried.length<3){st(`${model} 太忙，改用 ${alt.id}…`);return gemCall(input,{...opts,_t0:t0,_n:n,_model:alt.id,_tried:tried.concat(alt.id),_tries:0,_noThink:false},retried);}
+        if(alt&&tried.length<3){st(`${model} 太忙，改用 ${alt.id}…`);return gemCall(input,{...opts,_t0:t0,_n:n,_model:alt.id,_tried:tried.concat(alt.id),_tries:0,_thinkStep:0},retried);}
         err.message=`${model}：${err.message||'伺服器忙碌'}`;
       }
       throw fail(err,model);
     }
     if(opts._model&&opts._model!==gem.model()){lsSet(MODEL_LS,opts._model);toast(`${tried[0]} 太忙，已改用 ${opts._model}`);}
-    let text='',finish='',blocked='';
+    let text='',finish='',blocked='',usage=null;
     const take=obj=>{
+      if(obj&&obj.usageMetadata) usage=obj.usageMetadata;
       if(obj&&obj.promptFeedback&&obj.promptFeedback.blockReason) blocked=obj.promptFeedback.blockReason;
       const c=obj&&obj.candidates&&obj.candidates[0]; if(!c) return;
       if(c.finishReason) finish=c.finishReason;
@@ -1234,11 +1239,13 @@ a{color:var(--accent)}
     }
     if(blocked||/SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(finish)) throw aiErr('refused',null,text);
     if(!text.trim()) throw aiErr('empty_completion');
-    logGem({at:t0,kind:opts.kind||'',model,ms:Date.now()-t0,tries:n});
+    logGem({at:t0,kind:opts.kind||'',model,ms:Date.now()-t0,tries:n,think:think?(think.thinkingLevel||think.thinkingBudget):'預設',
+      thought:usage&&usage.thoughtsTokenCount||0,out:usage&&usage.candidatesTokenCount||0,finish});
     return {text,truncated:finish==='MAX_TOKENS'};
   }
   async function gemJson(prompt,opts){
-    const r=await gemCall(prompt,{fast:true,...opts,json:true,temperature:0.2});
+    const r=await gemCall(prompt,{fast:true,maxTokens:4096,...opts,json:true,temperature:0.2});
+    if(r.truncated) throw aiErr('invalid_json');
     const t=r.text.trim().replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'');
     try{return JSON.parse(t);}catch(e){const m=t.match(/[\[{][\s\S]*[\]}]/);if(m){try{return JSON.parse(m[0]);}catch(_){}}throw aiErr('invalid_json');}
   }
@@ -1345,8 +1352,10 @@ a{color:var(--accent)}
     if(state.ctl) return;
     const ctl=new AbortController(); state.ctl=ctl;
     showNote(''); $('thinking').hidden=false; updateAiUi();
-    migrateModel(); $('thinkingText').textContent=`${gem.model()} 估算中…`;
-    const opts={signal:ctl.signal,kind:'估算',onStatus:t=>{if(state.ctl===ctl)$('thinkingText').textContent=t;}};
+    migrateModel(); let base=`${gem.model()} 估算中…`; const t0=Date.now();
+    const paint=()=>{if(state.ctl!==ctl)return;const sec=Math.floor((Date.now()-t0)/1000);$('thinkingText').textContent=base+(sec>=3?`（${sec} 秒）`:'');};
+    paint(); const tick=setInterval(()=>{if(state.ctl!==ctl)clearInterval(tick);else paint();},1000);
+    const opts={signal:ctl.signal,kind:'估算',onStatus:t=>{base=t;paint();}};
     if(state.photos.length) opts.images=state.photos.map(x=>x.file);
     try{
       const res = await gemJson(buildPrompt(text,state.photos.length), opts);
