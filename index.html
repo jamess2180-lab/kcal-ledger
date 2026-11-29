@@ -1132,17 +1132,29 @@ a{color:var(--accent)}
       if(force||!cur||!list.some(m=>m.id===cur)) lsSet(MODEL_LS,pickDefaultModel(list).id);
     }catch(e){ if(e.code==='bad_key'||e.code==='forbidden') throw e; }
   }
-  async function blobToPart(blob){
+  // Gemini looks at images at roughly 768-1024px, so a 1024px JPEG keeps the detail and uploads several times faster
+  async function makePart(blob){
     let b=blob;
-    try{ if(blob.size>700*1024||!/^image\/(jpeg|png|webp)$/.test(blob.type||'')) b=(await compressImage(blob,1600,0.85)).blob; }catch(e){b=blob;}
+    try{ if(blob.size>350*1024||!/^image\/(jpeg|png|webp)$/.test(blob.type||'')) b=(await compressImage(blob,1024,0.82)).blob; }catch(e){b=blob;}
     const buf=new Uint8Array(await b.arrayBuffer()); let bin='';
     for(let i=0;i<buf.length;i+=0x8000) bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000));
     return {inline_data:{mime_type:b.type||'image/jpeg',data:btoa(bin)}};
   }
+  const partCache=new WeakMap();
+  function blobToPart(blob){
+    if(!partCache.has(blob)){const p=makePart(blob);p.catch(()=>partCache.delete(blob));partCache.set(blob,p);}
+    return partCache.get(blob);
+  }
+  // fast = as little "thinking" as the model allows; thinking is what makes a photo estimate take 10+ seconds
+  function thinkingFor(model){
+    if(/gemini-3/.test(model)) return {thinkingLevel:/flash/.test(model)?'minimal':'low'};
+    if(/gemini-2\.5/.test(model)) return {thinkingBudget:/pro/.test(model)?128:0};
+    return null;
+  }
   async function gemCall(input,opts={},retried){
     const key=gem.key(); if(!key) throw aiErr('no_key');
     await ensureModel(key);
-    const {images,signal,json,onText,system,temperature}=opts;
+    const {images,signal,json,onText,system,temperature,fast}=opts;
     const turns=typeof input==='string'?[{role:'user',content:input}]:input;
     const contents=turns.map(t=>({role:t.role==='assistant'?'model':'user',parts:[{text:t.content}]}));
     if(images&&images.length){const last=contents[contents.length-1];last.parts=(await Promise.all(images.map(blobToPart))).concat(last.parts);}
@@ -1152,18 +1164,21 @@ a{color:var(--accent)}
     if(temperature!=null) body.generationConfig.temperature=temperature;
     const stream=!!onText;
     const model=opts._model||gem.model(), tried=opts._tried||[model], tries=opts._tries||0;
+    const think=fast&&!opts._noThink?thinkingFor(model):null;
+    if(think) body.generationConfig.thinkingConfig=think;
     const url=`${GEMINI}/models/${encodeURIComponent(model)}:${stream?'streamGenerateContent?alt=sse':'generateContent'}`;
     let res;
     try{res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body),signal});}
     catch(e){throw aiErr(e&&e.name==='AbortError'?'cancelled':'network');}
     if(!res.ok){
       const err=await httpErr(res);
+      if(think&&err.code==='bad_request'&&/think/i.test(err.message||'')) return gemCall(input,{...opts,_model:model,_tried:tried,_tries:tries,_noThink:true},retried);
       if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,{...opts,_model:undefined,_tried:undefined,_tries:0},true);}
       if(err.code==='server_busy'){
         // overloaded: wait and retry the same model twice, then move to the next model on the list
         if(tries<2){await wait(1500*(tries+1),signal);return gemCall(input,{...opts,_model:model,_tried:tried,_tries:tries+1},retried);}
         const alt=altModel(tried);
-        if(alt&&tried.length<3) return gemCall(input,{...opts,_model:alt.id,_tried:tried.concat(alt.id),_tries:0},retried);
+        if(alt&&tried.length<3) return gemCall(input,{...opts,_model:alt.id,_tried:tried.concat(alt.id),_tries:0,_noThink:false},retried);
         err.message=`${model}：${err.message||'伺服器忙碌'}`;
       }
       throw err;
@@ -1201,7 +1216,7 @@ a{color:var(--accent)}
     return {text,truncated:finish==='MAX_TOKENS'};
   }
   async function gemJson(prompt,opts){
-    const r=await gemCall(prompt,{...opts,json:true,temperature:0.2});
+    const r=await gemCall(prompt,{fast:true,...opts,json:true,temperature:0.2});
     const t=r.text.trim().replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'');
     try{return JSON.parse(t);}catch(e){const m=t.match(/[\[{][\s\S]*[\]}]/);if(m){try{return JSON.parse(m[0]);}catch(_){}}throw aiErr('invalid_json');}
   }
@@ -1246,7 +1261,7 @@ a{color:var(--accent)}
       const cur=lsGet(MODEL_LS); if(!cur||!list.some(m=>m.id===cur)) lsSet(MODEL_LS,pickDefaultModel(list).id);
       fillModelSelect(); updateAiUi(); updateCoachUi();
       n.textContent=`key 有效，正在試用 ${gem.model()}…`;
-      await gemCall('只回覆兩個字：正常');
+      await gemCall('只回覆兩個字：正常',{fast:true});
       fillModelSelect();
       n.textContent=`連線成功，已儲存 key，目前用 ${gem.model()}。`;
     }catch(e){
@@ -1596,7 +1611,7 @@ a{color:var(--accent)}
     const list=Array.from(files||[]).filter(f=>/^image\//.test(f.type||'image/'));
     if(!list.length) return;
     if(room<=0){toast(`最多 ${state.maxPhotos} 張照片。`);return;}
-    list.slice(0,room).forEach(f=>{let url='';try{url=URL.createObjectURL(f);}catch(e){}state.photos.push({id:newId(),file:f,url});});
+    list.slice(0,room).forEach(f=>{let url='';try{url=URL.createObjectURL(f);}catch(e){}state.photos.push({id:newId(),file:f,url});blobToPart(f).catch(()=>{});});
     if(list.length>room) toast(`最多 ${state.maxPhotos} 張，多的 ${list.length-room} 張沒有加入。`);
     renderPhotos(); showNote('');
   }
