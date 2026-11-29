@@ -384,7 +384,7 @@ a{color:var(--accent)}
         </label>
         <button id="estimateBtn" class="primary" disabled>準備中…</button>
       </div>
-      <div id="thinking" class="thinking" hidden role="status"><span class="dots"><i></i><i></i><i></i></span><span>估算中，約需幾秒到半分鐘</span><button id="cancelBtn" class="link-btn">取消</button></div>
+      <div id="thinking" class="thinking" hidden role="status"><span class="dots"><i></i><i></i><i></i></span><span id="thinkingText">估算中…</span><button id="cancelBtn" class="link-btn">取消</button></div>
       <div class="composer-foot">
         <button id="manualBtn" class="link-btn">自己輸入數字</button>
         <span id="aiNote" class="note" role="status"></span>
@@ -519,6 +519,7 @@ a{color:var(--accent)}
       <div class="key-row2"><input id="gKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="貼上 Gemini API key"><button id="gKeyShow" class="ghost" type="button">顯示</button></div></div>
     <div class="btn-row"><button id="gTest" class="ghost" type="button">測試連線</button><span id="gNote" class="note" role="status"></span></div>
     <div class="field-full"><label for="gModel">模型<small>建議用 Flash，速度快又省額度。按「測試連線」會載入你可以用的模型。</small></label><select id="gModel"></select></div>
+    <p id="gLog" class="hint"></p>
     <h3>資料備份</h3>
     <p class="hint">資料和體態照都存在這台裝置的瀏覽器裡。建議每週匯出一次備份；換手機時在新手機匯入。匯入會和現有資料合併，不會覆蓋。</p>
     <div class="btn-row"><button id="exportBtn" class="ghost" type="button">匯出備份</button><label for="importInput" class="cam-btn big">匯入備份</label></div>
@@ -549,7 +550,7 @@ a{color:var(--accent)}
   const DEFAULT_GOALS = {kcal:2000, p:150, c:200, f:60};
   const KCAL_PER_KG = 7700;
   const LS_KEY = 'kcal-ledger-v2';
-  const KEY_LS='kcal-ledger-gemini-key', MODEL_LS='kcal-ledger-gemini-model', MODELS_LS='kcal-ledger-gemini-models', LAST_BACKUP_LS='kcal-ledger-last-backup';
+  const KEY_LS='kcal-ledger-gemini-key', MODEL_LS='kcal-ledger-gemini-model', MODELS_LS='kcal-ledger-gemini-models', LAST_BACKUP_LS='kcal-ledger-last-backup', MODEL_USER_LS='kcal-ledger-gemini-model-user', RANK_LS='kcal-ledger-gemini-rank', LOG_LS='kcal-ledger-gemini-log';
   const POSES={front:'正面',side:'側面',back:'背面'};
   const WD = '日一二三四五六';
   const SVGNS = 'http://www.w3.org/2000/svg';
@@ -896,7 +897,7 @@ a{color:var(--accent)}
     const g=effGoals();
     $('goalKcal').value=g.kcal; $('goalP').value=g.p; $('goalF').value=g.f; $('goalC').value=g.c;
     $('gKey').value=gem.key(); $('gKey').type='password'; $('gKeyShow').textContent='顯示'; $('gNote').textContent='';
-    fillModelSelect(); updateStorageNote();
+    fillModelSelect(); updateStorageNote(); renderGemLog();
     updateSheet(); $('sheet').hidden=false;
     if(focus==='key') setTimeout(()=>{const k=$('gKey');k.scrollIntoView({block:'center'});try{k.focus({preventScroll:true});}catch(e){}},60);
   }
@@ -1119,6 +1120,24 @@ a{color:var(--accent)}
     return list.slice().sort((a,b)=>score(b)-score(a));
   }
   function pickDefaultModel(list){return rankModels(list)[0];}
+  function migrateModel(){
+    if(lsGet(RANK_LS)==='2') return; lsSet(RANK_LS,'2');
+    const list=cachedModels(); if(!list.length||lsGet(MODEL_USER_LS)) return;
+    lsSet(MODEL_LS,pickDefaultModel(list).id);
+  }
+  function logGem(r){
+    let l=[];try{l=JSON.parse(lsGet(LOG_LS)||'[]');}catch(e){} if(!Array.isArray(l)) l=[];
+    l.unshift(r); lsSet(LOG_LS,JSON.stringify(l.slice(0,5)));
+  }
+  function renderGemLog(){
+    const el=$('gLog'); if(!el) return;
+    let l=[];try{l=JSON.parse(lsGet(LOG_LS)||'[]');}catch(e){}
+    if(!Array.isArray(l)||!l.length){el.textContent='';return;}
+    el.textContent='最近的 AI 呼叫：'+l.slice(0,3).map(r=>{
+      const d=new Date(r.at), hm=`${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+      return `${hm} ${r.kind||''} ${r.model} ${(r.ms/1000).toFixed(1)} 秒`+(r.tries>1?`（試了 ${r.tries} 次）`:'')+(r.err?`，失敗：${r.err}`:'');
+    }).join('；')+'。';
+  }
   function cachedModels(){try{const l=JSON.parse(lsGet(MODELS_LS)||'[]');return Array.isArray(l)?l:[];}catch(e){return [];}}
   // another model to try when the current one is overloaded
   function altModel(not){return rankModels(cachedModels()).find(m=>!not.includes(m.id)&&!/pro/.test(m.id));}
@@ -1153,7 +1172,9 @@ a{color:var(--accent)}
   }
   async function gemCall(input,opts={},retried){
     const key=gem.key(); if(!key) throw aiErr('no_key');
-    await ensureModel(key);
+    migrateModel(); await ensureModel(key);
+    const t0=opts._t0||Date.now(), n=(opts._n||0)+1, st=opts.onStatus||(()=>{});
+    const fail=(err,m)=>{if(err.code!=='cancelled')logGem({at:t0,kind:opts.kind||'',model:m,ms:Date.now()-t0,tries:n,err:err.code});return err;};
     const {images,signal,json,onText,system,temperature,fast}=opts;
     const turns=typeof input==='string'?[{role:'user',content:input}]:input;
     const contents=turns.map(t=>({role:t.role==='assistant'?'model':'user',parts:[{text:t.content}]}));
@@ -1169,19 +1190,19 @@ a{color:var(--accent)}
     const url=`${GEMINI}/models/${encodeURIComponent(model)}:${stream?'streamGenerateContent?alt=sse':'generateContent'}`;
     let res;
     try{res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body),signal});}
-    catch(e){throw aiErr(e&&e.name==='AbortError'?'cancelled':'network');}
+    catch(e){throw fail(aiErr(e&&e.name==='AbortError'?'cancelled':'network'),model);}
     if(!res.ok){
       const err=await httpErr(res);
-      if(think&&err.code==='bad_request'&&/think/i.test(err.message||'')) return gemCall(input,{...opts,_model:model,_tried:tried,_tries:tries,_noThink:true},retried);
-      if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,{...opts,_model:undefined,_tried:undefined,_tries:0},true);}
+      if(think&&err.code==='bad_request'&&/think/i.test(err.message||'')) return gemCall(input,{...opts,_t0:t0,_n:n,_model:model,_tried:tried,_tries:tries,_noThink:true},retried);
+      if(err.code==='model_not_found'&&!retried){await ensureModel(key,true);return gemCall(input,{...opts,_t0:t0,_n:n,_model:undefined,_tried:undefined,_tries:0},true);}
       if(err.code==='server_busy'){
-        // overloaded: wait and retry the same model twice, then move to the next model on the list
-        if(tries<2){await wait(1500*(tries+1),signal);return gemCall(input,{...opts,_model:model,_tried:tried,_tries:tries+1},retried);}
+        // overloaded: retry the same model once after 1 s, then move to the next model on the list
+        if(tries<1){st(`${model} 忙碌中，1 秒後重試…`);await wait(1000,signal);st(`${model} 重試中…`);return gemCall(input,{...opts,_t0:t0,_n:n,_model:model,_tried:tried,_tries:tries+1},retried);}
         const alt=altModel(tried);
-        if(alt&&tried.length<3) return gemCall(input,{...opts,_model:alt.id,_tried:tried.concat(alt.id),_tries:0,_noThink:false},retried);
+        if(alt&&tried.length<3){st(`${model} 太忙，改用 ${alt.id}…`);return gemCall(input,{...opts,_t0:t0,_n:n,_model:alt.id,_tried:tried.concat(alt.id),_tries:0,_noThink:false},retried);}
         err.message=`${model}：${err.message||'伺服器忙碌'}`;
       }
-      throw err;
+      throw fail(err,model);
     }
     if(opts._model&&opts._model!==gem.model()){lsSet(MODEL_LS,opts._model);toast(`${tried[0]} 太忙，已改用 ${opts._model}`);}
     let text='',finish='',blocked='';
@@ -1213,6 +1234,7 @@ a{color:var(--accent)}
     }
     if(blocked||/SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(finish)) throw aiErr('refused',null,text);
     if(!text.trim()) throw aiErr('empty_completion');
+    logGem({at:t0,kind:opts.kind||'',model,ms:Date.now()-t0,tries:n});
     return {text,truncated:finish==='MAX_TOKENS'};
   }
   async function gemJson(prompt,opts){
@@ -1258,12 +1280,13 @@ a{color:var(--accent)}
       const list=await listModels(key);
       if(!list.length) throw aiErr('model_not_found');
       lsSet(KEY_LS,key); lsSet(MODELS_LS,JSON.stringify(list));
-      const cur=lsGet(MODEL_LS); if(!cur||!list.some(m=>m.id===cur)) lsSet(MODEL_LS,pickDefaultModel(list).id);
+      const cur=lsGet(MODEL_LS); if(!cur||!list.some(m=>m.id===cur)||!lsGet(MODEL_USER_LS)) lsSet(MODEL_LS,pickDefaultModel(list).id);
       fillModelSelect(); updateAiUi(); updateCoachUi();
       n.textContent=`key 有效，正在試用 ${gem.model()}…`;
-      await gemCall('只回覆兩個字：正常',{fast:true});
-      fillModelSelect();
-      n.textContent=`連線成功，已儲存 key，目前用 ${gem.model()}。`;
+      const t=Date.now();
+      await gemCall('只回覆兩個字：正常',{fast:true,kind:'測試',onStatus:x=>{n.textContent=x;}});
+      fillModelSelect(); renderGemLog();
+      n.textContent=`連線成功，已儲存 key，目前用 ${gem.model()}，回應花了 ${((Date.now()-t)/1000).toFixed(1)} 秒。`;
     }catch(e){
       if(e&&e.code==='server_busy'){n.textContent=`key 有效，但 Gemini 目前忙碌中，稍後再試或換一個模型。（${String(e.message||'').slice(0,120)}）`;return;}
       n.textContent=({bad_key:'API key 無效，請確認有完整貼上。',forbidden:'這個 key 沒有使用權限，請到 AI Studio 確認。',network:'連不上 Gemini，請檢查網路。',rate_limited:'請求太頻繁，稍等一下再試。',model_not_found:'這個 key 沒有可用的 Gemini 模型。'})[e&&e.code]||('連線失敗：'+((e&&e.message)||'未知錯誤'));
@@ -1322,7 +1345,8 @@ a{color:var(--accent)}
     if(state.ctl) return;
     const ctl=new AbortController(); state.ctl=ctl;
     showNote(''); $('thinking').hidden=false; updateAiUi();
-    const opts={signal:ctl.signal};
+    migrateModel(); $('thinkingText').textContent=`${gem.model()} 估算中…`;
+    const opts={signal:ctl.signal,kind:'估算',onStatus:t=>{if(state.ctl===ctl)$('thinkingText').textContent=t;}};
     if(state.photos.length) opts.images=state.photos.map(x=>x.file);
     try{
       const res = await gemJson(buildPrompt(text,state.photos.length), opts);
@@ -2004,7 +2028,7 @@ a{color:var(--accent)}
   $('coachKeyBtn').onclick=()=>openSheet('key');
   $('gKey').addEventListener('change',()=>{lsSet(KEY_LS,$('gKey').value.trim());updateAiUi();updateCoachUi();});
   $('gKeyShow').onclick=()=>{const k=$('gKey'),show=k.type==='password';k.type=show?'text':'password';$('gKeyShow').textContent=show?'隱藏':'顯示';};
-  $('gModel').onchange=()=>{lsSet(MODEL_LS,$('gModel').value);$('gNote').textContent='已切換到 '+$('gModel').value+'。';};
+  $('gModel').onchange=()=>{lsSet(MODEL_LS,$('gModel').value);lsSet(MODEL_USER_LS,'1');$('gNote').textContent='已切換到 '+$('gModel').value+'。';};
   $('gTest').onclick=testGemini;
   $('exportBtn').onclick=exportBackup;
   $('importInput').onchange=()=>{const f=$('importInput').files[0];$('importInput').value='';if(f)importBackup(f);};
